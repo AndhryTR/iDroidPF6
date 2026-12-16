@@ -35,6 +35,7 @@ std::string joined(const std::vector<int>& cpus) {
 struct Fake {
   std::vector<GpuPolicy> policies;
   std::vector<int> allowed;
+  std::vector<int> cur_cpus;
   std::vector<GpuPerf::Thread> threads;
   bool refuse_nice = false, refuse_cpus = false;
   std::chrono::steady_clock::time_point now{};
@@ -66,6 +67,10 @@ int seam_set_cpus(int32_t tid, const std::vector<int>& cpus) {
     errno = EINVAL;
     return -1;
   }
+  return 0;
+}
+int seam_get_cpus(int32_t, std::vector<int>* cpus) {
+  *cpus = g->cur_cpus;
   return 0;
 }
 std::chrono::steady_clock::time_point seam_now() { return g->now; }
@@ -487,6 +492,75 @@ void test_exynos2400_plan() {
   check(joined(plan.cpus) == "4,5,6,7,8,9", "Exynos 2400e P set is the same six CPUs");
 }
 
+void test_affinity_drift_repinned() {
+  Fake fake;
+  g = &fake;
+  fake.policies = sm8735();
+  fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+  fake.threads = {{101, "reims-vgpu.wind"}};
+  auto seams = test_seams();
+  seams.get_cpus = seam_get_cpus;
+  GpuPerf perf(seam_say, seams);
+  perf.init();
+  fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(10));
+  perf.apply_placement();
+  check(fake.nices.size() == 1 && fake.pins.size() == 1, "initial placement sets nice and P-core pin");
+
+  // Already on P-cores (or subset when a P-core goes offline): no redundant re-pin.
+  fake.cur_cpus = {0, 1, 2, 3, 4, 5};
+  fake.now += std::chrono::milliseconds(500);
+  perf.apply_placement();
+  fake.cur_cpus = {0, 1, 2, 3, 4};
+  fake.now += std::chrono::milliseconds(500);
+  perf.apply_placement();
+  check(fake.pins.size() == 1, "already-pinned or subset mask is not re-pinned");
+
+  // Temporarily caged to background E-cores: do not trigger EINVAL re-pin or refusal noise.
+  fake.cur_cpus = {6, 7};
+  fake.now += std::chrono::milliseconds(500);
+  perf.apply_placement();
+  check(fake.pins.size() == 1 && logged("was refused") == 0,
+        "E-core-only cpuset does not trigger re-pin or refusal");
+
+  // Returned to top-app (mask reset to 0-7): re-pin without calling setpriority again.
+  fake.cur_cpus = {0, 1, 2, 3, 4, 5, 6, 7};
+  fake.now += std::chrono::milliseconds(500);
+  perf.apply_placement();
+  check(fake.pins.size() == 2 && joined(fake.pins[1].second) == "0,1,2,3,4,5",
+        "affinity reset to 0-7 is re-pinned to P-cores");
+  check(fake.nices.size() == 1, "re-pin does not re-apply setpriority");
+}
+
+void test_plan_recovers_after_narrow_startup_cpuset() {
+  Fake fake;
+  g = &fake;
+  // SM8635 (POCO F6): 3x A520 at 2.016 GHz, 4x A720 at 2.803, 1x X4 at 3.014.
+  fake.policies = {{2016000, {0, 1, 2}}, {2803200, {3, 4, 5, 6}}, {3014400, {7}}};
+  fake.allowed = {3, 4, 5, 6, 7};  // narrowed launch cpuset looks symmetric (within 10%)
+  fake.threads = {{101, "reims-vgpu.wind"}};
+  auto seams = test_seams();
+  seams.get_cpus = seam_get_cpus;
+  GpuPerf perf(seam_say, seams);
+  perf.init();
+  check(!perf.has_p_cores(), "narrowed startup cpuset initially finds no P-cores");
+  fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(10));
+  perf.apply_placement();
+  check(fake.nices.size() == 1 && fake.pins.empty(),
+        "initial placement sets nice -8 with no pin while symmetric");
+
+  // Widened to full 0-7: next scan upgrades plan and pins already-boosted threads to 3-7.
+  fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+  fake.cur_cpus = {0, 1, 2, 3, 4, 5, 6, 7};
+  fake.now += std::chrono::milliseconds(500);
+  perf.apply_placement();
+  check(perf.has_p_cores() && joined(perf.p_cpus()) == "3,4,5,6,7",
+        "widened cpuset upgrades plan to P-cores 3-7");
+  check(logged("the P set is 5 of the 8 CPUs") == 1, "logs the upgraded P-set once");
+  check(fake.pins.size() == 1 && joined(fake.pins[0].second) == "3,4,5,6,7",
+        "already-boosted frame thread is pinned to 3-7");
+  check(fake.nices.size() == 1, "upgrade does not re-apply setpriority");
+}
+
 }  // namespace
 
 int main() {
@@ -505,6 +579,8 @@ int main() {
   test_no_plan_no_scan();
   test_frame_thread_names();
   test_exynos2400_plan();
+  test_affinity_drift_repinned();
+  test_plan_recovers_after_narrow_startup_cpuset();
   printf("%s: %d failure(s)\n", failures ? "FAIL" : "ok", failures);
   return failures != 0;
 }

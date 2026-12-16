@@ -82,9 +82,9 @@ class FrameHint {
 
  public:
   // What a thread is, for the fallback ranking: the window that draws the frame, a core
-  // translation/display thread, a frame-critical vGPU control/queue/lane/surface thread, the
-  // host's other threads, and the library's background workers.
-  enum class ThreadKind { kWindow, kFrame, kVgpu, kHost, kLibrary };
+  // translation/display thread, a frame-critical vGPU control/queue/lane/surface thread, a guest
+  // client worker, the host's other threads, and the library's background workers.
+  enum class ThreadKind { kWindow, kFrame, kVgpu, kClient, kHost, kLibrary };
 
   // Accept numbered workers and the unnumbered names proposed in #1802.
   static ThreadKind classify_comm(const char* comm) {
@@ -101,7 +101,9 @@ class FrameHint {
         matches_worker("rvg-lane", 8) || matches_worker("rvg-helper", 10) ||
         strncmp(comm, "rvg-surfaces-", 13) == 0)
       return ThreadKind::kVgpu;
-    if (strncmp(comm, "reims-vgpu", 10) == 0 || strncmp(comm, "rvg-", 4) == 0)
+    if (strncmp(comm, "gpu-client-", 11) == 0) return ThreadKind::kClient;
+    if (strncmp(comm, "reims-vgpu", 10) == 0 || strncmp(comm, "rvg-", 4) == 0 ||
+        strncmp(comm, "m2v-reaper", 10) == 0 || strncmp(comm, "m2v-blocks", 10) == 0)
       return ThreadKind::kLibrary;
     return ThreadKind::kHost;
   }
@@ -196,8 +198,9 @@ class FrameHint {
   // submit and completion threads and this host's service and display threads carry the frame;
   // `reims-vgpu.graphics-*` control, refresh, ring0, queue, lane, and surface threads (shortened
   // on Linux to `rvg-*` inside `thread_times.rs`) form their own tier below core frame threads so
-  // early TIDs cannot evict them on capped devices; the rest of the library's `rvg-*` /
-  // `reims-vgpu*` threads are background workers.
+  // early TIDs cannot evict them on capped devices; `gpu-client-*` handles guest GPU requests; the
+  // rest of the library's `rvg-*` / `reims-vgpu*` / `m2v-reaper` / `m2v-blocks` threads are
+  // background workers.
   static ThreadKind thread_kind(int32_t tid) {
     char comm[64] = {};
     if (!thread_comm(tid, comm)) return ThreadKind::kHost;
@@ -255,13 +258,13 @@ class FrameHint {
   }
 
   // Rank threads only on fallback: the thread reporting the frame, the window thread that
-  // draws it, the core translation/display threads, the frame-critical vGPU threads, the host's
-  // other threads, then the library's background workers. Within each group keep current members
-  // ahead of new arrivals, so a new thread of a tier can replace a lower tier without displacing a
-  // peer.
+  // draws it, the core translation/display threads, the frame-critical vGPU threads, guest client
+  // threads, the host's other threads, then the library's background workers. Within each group
+  // keep current members ahead of new arrivals, so a new thread of a tier can replace a lower tier
+  // without displacing a peer.
   std::vector<int32_t> preferred() const {
     std::vector<int32_t> held_window, fresh_window, held_frame, fresh_frame, held_vgpu,
-        fresh_vgpu, held_host, fresh_host, held_library, fresh_library;
+        fresh_vgpu, held_client, fresh_client, held_host, fresh_host, held_library, fresh_library;
     std::vector<int32_t> chosen;
     const int32_t self = seams_.self();
     for (int32_t tid : all_) {
@@ -281,6 +284,9 @@ class FrameHint {
         case ThreadKind::kVgpu:
           list = held ? &held_vgpu : &fresh_vgpu;
           break;
+        case ThreadKind::kClient:
+          list = held ? &held_client : &fresh_client;
+          break;
         case ThreadKind::kLibrary:
           list = held ? &held_library : &fresh_library;
           break;
@@ -291,7 +297,8 @@ class FrameHint {
       list->push_back(tid);
     }
     for (const auto* list : {&held_window, &fresh_window, &held_frame, &fresh_frame, &held_vgpu,
-                             &fresh_vgpu, &held_host, &fresh_host, &held_library, &fresh_library})
+                             &fresh_vgpu, &held_client, &fresh_client, &held_host, &fresh_host,
+                             &held_library, &fresh_library})
       chosen.insert(chosen.end(), list->begin(), list->end());
     return chosen;
   }

@@ -27,6 +27,7 @@ struct Fake {
   std::vector<int32_t> window;   // the library's window thread among them
   std::vector<int32_t> frame;    // the core translation/display threads among them
   std::vector<int32_t> vgpu;     // the frame-critical vGPU control/queue/lane/surface threads
+  std::vector<int32_t> clients;  // guest request threads (gpu-client-*)
   int32_t self = 0;
   int64_t now = 0;
   int cap = 0;                                        // 0: no advertised limit
@@ -58,6 +59,8 @@ FrameHint::ThreadKind seam_thread_kind(int32_t tid) {
     if (frame == tid) return FrameHint::ThreadKind::kFrame;
   for (int32_t vgpu : g->vgpu)
     if (vgpu == tid) return FrameHint::ThreadKind::kVgpu;
+  for (int32_t client : g->clients)
+    if (client == tid) return FrameHint::ThreadKind::kClient;
   for (int32_t worker : g->workers)
     if (worker == tid) return FrameHint::ThreadKind::kLibrary;
   return FrameHint::ThreadKind::kHost;
@@ -435,6 +438,61 @@ void test_timeout_samples() {
         "a second of only timeouts logs them without a swap-to-picture sample");
 }
 
+void test_client_threads_above_host_and_workers() {
+  check(FrameHint::classify_comm("gpu-client-1") == FrameHint::ThreadKind::kClient,
+        "gpu-client-1 is classified as kClient");
+  check(FrameHint::classify_comm("gpu-client-20") == FrameHint::ThreadKind::kClient,
+        "gpu-client-20 is classified as kClient");
+  check(FrameHint::classify_comm("m2v-reaper") == FrameHint::ThreadKind::kLibrary,
+        "m2v-reaper is demoted to kLibrary");
+  check(FrameHint::classify_comm("m2v-blocks") == FrameHint::ThreadKind::kLibrary,
+        "m2v-blocks is demoted to kLibrary");
+  check(FrameHint::classify_comm("binder:6985_1") == FrameHint::ThreadKind::kHost,
+        "binder thread stays kHost");
+
+  Fake fake;
+  g = &fake;
+  fake.self = 950;
+  fake.window = {915};
+  fake.frame = {911, 912};
+  fake.vgpu = {801, 802};
+  fake.clients = {920, 921, 922};
+  fake.workers = {10, 11, 901, 902};  // early-TID m2v-reaper, m2v-blocks, compile threads
+  // Include >32 total threads with early-TID kHost (binder, peer-watch) and kLibrary workers.
+  fake.threads = {10, 11, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+                  38, 39, 40, 41, 42, 43, 44, 45, 801, 802, 901, 902, 911, 912, 915, 920, 921, 922,
+                  950};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  second(hint);
+  check(fake.made.size() == 1 && fake.made[0].size() == 32,
+        "over 32 threads caps session at 32");
+  auto has = [](const std::vector<int32_t>& v, int32_t id) {
+    return std::find(v.begin(), v.end(), id) != v.end();
+  };
+  check(has(fake.made[0], 920) && has(fake.made[0], 921) && has(fake.made[0], 922),
+        "all kClient threads fit inside the 32-thread cap ahead of background workers");
+  check(!has(fake.made[0], 10) && !has(fake.made[0], 11) && !has(fake.made[0], 901) &&
+            !has(fake.made[0], 902),
+        "background kLibrary workers are evicted before kHost and kClient");
+
+  Fake capped;
+  g = &capped;
+  capped.self = 950;
+  capped.cap = 8;
+  capped.refuse_above = 8;
+  capped.window = {915};
+  capped.frame = {911, 912};
+  capped.vgpu = {801, 802};
+  capped.clients = {920, 921};
+  capped.workers = {10, 11};
+  capped.threads = {10, 11, 20, 21, 801, 802, 911, 912, 915, 920, 921, 950};
+  FrameHint small_hint(seam_say, test_seams(), &capped);
+  second(small_hint);
+  check(capped.made.size() == 2 &&
+            capped.made[1] == std::vector<int32_t>({950, 915, 911, 912, 801, 802, 920, 921}),
+        "under an 8-thread cap, kClient precedes early-TID kHost and kLibrary");
+}
+
 }  // namespace
 
 int main() {
@@ -453,6 +511,7 @@ int main() {
   test_workload_increase_on_idle_resume();
   test_vgpu_threads_above_host_and_workers();
   test_decoder_name();
+  test_client_threads_above_host_and_workers();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

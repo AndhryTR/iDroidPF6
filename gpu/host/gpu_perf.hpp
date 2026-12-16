@@ -197,6 +197,7 @@ class GpuPerf {
     std::vector<Thread> (*threads)() = nullptr;
     int (*set_nice)(int32_t tid, int nice_val) = nullptr;                  // 0 and its errno follow a success
     int (*set_cpus)(int32_t tid, const std::vector<int>& cpus) = nullptr;  // the same
+    int (*get_cpus)(int32_t tid, std::vector<int>* cpus) = nullptr;        // optional current affinity
     std::chrono::steady_clock::time_point (*now)() = nullptr;
   };
 
@@ -212,7 +213,10 @@ class GpuPerf {
   }
 
   // Whether a placement is planned at all (the P set from init).
-  bool has_p_cores() const { return plan_.has_p_cores; }
+  bool has_p_cores() const {
+    std::lock_guard<std::mutex> hold(lock_);
+    return plan_.has_p_cores;
+  }
   const std::vector<int>& p_cpus() const { return plan_.cpus; }
 
   // Which of a placement's two calls a thread refused, and with what errno.
@@ -226,24 +230,14 @@ class GpuPerf {
   // set can refuse the affinity, and a refusal is retried by the next scan. `refused` says which
   // call said no, when one did.
   bool boost_tid(int32_t tid, int nice_val, bool pin_p, Refusal* refused = nullptr) {
-    Refusal r;
-    if (seams_.set_nice(tid, nice_val) != 0) {
-      r.refused = true;
-      r.error = errno;
-    }
-    if (pin_p && plan_.has_p_cores && seams_.set_cpus(tid, plan_.cpus) != 0) {
-      // Both refused: the affinity is the one worth naming.
-      r.refused = true;
-      r.affinity = true;
-      r.error = errno;
-    }
-    if (refused) *refused = r;
-    return !r.refused;
+    std::lock_guard<std::mutex> hold(lock_);
+    return boost_tid_locked(tid, nice_val, pin_p, refused);
   }
 
   // Each thread of this process whose work is a frame's. QueueCreate bursts call this often: a
   // full scan waits 500 ms after the last (the first always scans), and a thread it has placed is
-  // not placed again unless its TID now names another thread.
+  // not placed again unless its TID now names another thread, the plan upgraded after a narrow
+  // startup cpuset, or Android reset its affinity back onto non-P cores.
   void apply_placement() {
     std::lock_guard<std::mutex> hold(lock_);
     plan_locked();
@@ -252,15 +246,33 @@ class GpuPerf {
       placed_at_ = now;
     else
       return;
+    refresh_plan_locked();
     std::unordered_set<int32_t> live;
     for (const Thread& t : seams_.threads()) {
       live.insert(t.tid);
       if (!is_frame_thread(t.comm)) continue;
       auto it = boosted_.find(t.tid);
-      if (it != boosted_.end() && it->second == t.comm) continue;
+      if (it != boosted_.end() && it->second.comm == t.comm) {
+        if (plan_.has_p_cores) {
+          if (!it->second.pinned) {
+            if (seams_.set_cpus(t.tid, plan_.cpus) == 0) {
+              it->second.pinned = true;
+            } else {
+              note_refusal(t.tid, t.comm, Refusal{true, true, errno});
+            }
+          } else if (seams_.get_cpus) {
+            std::vector<int> current;
+            if (seams_.get_cpus(t.tid, &current) == 0 && needs_repin(current, plan_.cpus)) {
+              if (seams_.set_cpus(t.tid, plan_.cpus) != 0)
+                note_refusal(t.tid, t.comm, Refusal{true, true, errno});
+            }
+          }
+        }
+        continue;
+      }
       Refusal refused;
-      if (boost_tid(t.tid, -8, true, &refused)) {
-        boosted_[t.tid] = t.comm;
+      if (boost_tid_locked(t.tid, -8, true, &refused)) {
+        boosted_[t.tid] = {t.comm, plan_.has_p_cores};
       } else if (refused.refused) {
         note_refusal(t.tid, t.comm, refused);
       }
@@ -277,10 +289,11 @@ class GpuPerf {
     std::lock_guard<std::mutex> hold(lock_);
     plan_locked();
     auto it = boosted_.find(tid);
-    if (it != boosted_.end() && it->second == comm) return true;
+    if (it != boosted_.end() && it->second.comm == comm && (!plan_.has_p_cores || it->second.pinned))
+      return true;
     Refusal refused;
-    if (boost_tid(tid, -8, true, &refused)) {
-      boosted_[tid] = comm;
+    if (boost_tid_locked(tid, -8, true, &refused)) {
+      boosted_[tid] = {comm, plan_.has_p_cores};
       return true;
     }
     if (refused.refused) note_refusal(tid, comm, refused);
@@ -292,7 +305,7 @@ class GpuPerf {
   static bool is_frame_thread(const std::string& comm) {
     const auto kind = FrameHint::classify_comm(comm.c_str());
     return kind == FrameHint::ThreadKind::kWindow || kind == FrameHint::ThreadKind::kFrame ||
-           kind == FrameHint::ThreadKind::kVgpu || comm.compare(0, 11, "gpu-client-") == 0;
+           kind == FrameHint::ThreadKind::kVgpu || kind == FrameHint::ThreadKind::kClient;
   }
 
   const GpuPlan& plan() const { return plan_; }
@@ -315,7 +328,9 @@ class GpuPerf {
   void plan_locked() {
     if (planned_) return;
     planned_ = true;
-    plan_ = gpu_plan(seams_.policies(), seams_.allowed());
+    last_allowed_ = seams_.allowed();
+    std::sort(last_allowed_.begin(), last_allowed_.end());
+    plan_ = gpu_plan(seams_.policies(), last_allowed_);
     if (!plan_.has_p_cores) {
       say_("the CPU placement: %s", plan_.why.c_str());
       return;
@@ -325,12 +340,56 @@ class GpuPerf {
          cpus.c_str());
   }
 
+  // If startup saw a narrowed cpuset without P-cores, upgrade the plan once Android widens it.
+  void refresh_plan_locked() {
+    if (plan_.has_p_cores || !seams_.allowed || !seams_.policies) return;
+    auto allowed = seams_.allowed();
+    std::sort(allowed.begin(), allowed.end());
+    if (allowed == last_allowed_) return;
+    last_allowed_ = std::move(allowed);
+    GpuPlan next = gpu_plan(seams_.policies(), last_allowed_);
+    if (!next.has_p_cores) return;
+    plan_ = std::move(next);
+    std::string cpus = format_cpus(plan_.cpus);
+    say_("the CPU placement: %s; the frame threads get nice -8 on cpu %s", plan_.why.c_str(),
+         cpus.c_str());
+  }
+
+  bool boost_tid_locked(int32_t tid, int nice_val, bool pin_p, Refusal* refused) {
+    Refusal r;
+    if (seams_.set_nice(tid, nice_val) != 0) {
+      r.refused = true;
+      r.error = errno;
+    }
+    if (pin_p && plan_.has_p_cores && seams_.set_cpus(tid, plan_.cpus) != 0) {
+      // Both refused: the affinity is the one worth naming.
+      r.refused = true;
+      r.affinity = true;
+      r.error = errno;
+    }
+    if (refused) *refused = r;
+    return !r.refused;
+  }
+
+  // Re-pin only when a thread spans both P-cores and non-P-cores (e.g. reset to 0-7), avoiding
+  // syscalls on subset masks (offline P-core) and EINVAL when caged to an E-core cpuset.
+  static bool needs_repin(const std::vector<int>& current, const std::vector<int>& p_cpus) {
+    bool has_p = false, has_non_p = false;
+    for (int c : current) {
+      if (std::binary_search(p_cpus.begin(), p_cpus.end(), c)) has_p = true;
+      else has_non_p = true;
+      if (has_p && has_non_p) return true;
+    }
+    return false;
+  }
+
   void defaults() {
     seams_.policies = &GpuPerf::sysfs_policies;
     seams_.allowed = &GpuPerf::self_allowed;
     seams_.threads = &GpuPerf::self_threads;
     seams_.set_nice = &GpuPerf::sys_set_nice;
     seams_.set_cpus = &GpuPerf::sys_set_cpus;
+    seams_.get_cpus = &GpuPerf::sys_get_cpus;
     seams_.now = &GpuPerf::steady_now;
   }
 
@@ -457,17 +516,34 @@ class GpuPerf {
     return sched_setaffinity(tid, sizeof mask, &mask);
   }
 
+  static int sys_get_cpus(int32_t tid, std::vector<int>* cpus) {
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (sched_getaffinity(tid, sizeof mask, &mask) != 0) return -1;
+    cpus->clear();
+    for (int c = 0; c < CPU_SETSIZE; ++c)
+      if (CPU_ISSET(c, &mask)) cpus->push_back(c);
+    return 0;
+  }
+
   static std::chrono::steady_clock::time_point steady_now() { return std::chrono::steady_clock::now(); }
+
+  struct Boosted {
+    std::string comm;
+    bool pinned = false;
+  };
 
   void (*say_)(const char* fmt, ...) = nullptr;
   Seams seams_{};
-  std::mutex lock_;  // one look at /proc at a time
+  mutable std::mutex lock_;  // one look at /proc at a time
   GpuPlan plan_{};
   bool planned_ = false;
+  std::vector<int> last_allowed_;
   int nice_refusals_ = 0;      // under lock: what a refusal of each call has said, three times each
   int affinity_refusals_ = 0;
-  // Under lock: each thread already given render priority, by the name it had: a thread whose TID
-  // the kernel gives to another is not mistaken for the one that had it.
-  std::unordered_map<int32_t, std::string> boosted_;
+  // Under lock: each thread already given render priority, by the name it had and whether it took
+  // the P-core affinity: a thread whose TID the kernel gives to another is not mistaken for the
+  // one that had it.
+  std::unordered_map<int32_t, Boosted> boosted_;
   std::chrono::steady_clock::time_point placed_at_{};  // under lock: the last full scan
 };
